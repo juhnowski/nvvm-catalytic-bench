@@ -1,0 +1,15 @@
+# Cargo.toml
+[workspace]
+resolver = "2"
+members = [
+    "crates/cat_common",
+    "crates/cat_kernels",
+    "crates/cat_bench",
+]
+default-members = ["crates/cat_common", "crates/cat_bench"]
+
+[workspace.dependencies]
+cust = { path = "C:/dev/rust-cuda/crates/cust" }
+cuda_builder = { path = "C:/dev/rust-cuda/crates/cuda_builder", features = ["rustc_codegen_nvvm"] }
+cuda_std = { path = "C:/dev/rust-cuda/crates/cuda_std" }
+cat_common = { path = "crates/cat_common" }

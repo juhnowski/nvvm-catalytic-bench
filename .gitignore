@@ -1,0 +1,32 @@
+# .gitignore
+
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# CUDA / NVVM generated artifacts
+*.ptx
+*.cubin
+*.fatbin
+*.ll
+*.bc
+*.nvvm
+
+# IDE & Editors (Zed, VS Code)
+.zed/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS generated files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Temporary & benchmark logs
+*.log
+*.prof
+*.nsys-rep
+*.ncu-rep

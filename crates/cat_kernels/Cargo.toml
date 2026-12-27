@@ -1,0 +1,12 @@
+# crates/cat_kernels/Cargo.toml
+[package]
+name = "cat_kernels"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+cat_common.workspace = true
+cuda_std.workspace = true

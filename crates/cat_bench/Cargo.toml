@@ -1,0 +1,12 @@
+# crates/cat_bench/Cargo.toml
+[package]
+name = "cat_bench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+cat_common.workspace = true
+cust.workspace = true
+
+[build-dependencies]
+cuda_builder.workspace = true
