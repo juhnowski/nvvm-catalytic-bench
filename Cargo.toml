@@ -9,7 +9,7 @@ members = [
 default-members = ["crates/cat_common", "crates/cat_bench"]
 
 [workspace.dependencies]
-cust = { path = "C:/dev/rust-cuda/crates/cust" }
-cuda_builder = { path = "C:/dev/rust-cuda/crates/cuda_builder", features = ["rustc_codegen_nvvm"] }
-cuda_std = { path = "C:/dev/rust-cuda/crates/cuda_std" }
+cust = { path = "/home/ilya/rust-cuda/crates/cust" }
+cuda_builder = { path = "/home/ilya/rust-cuda/crates/cuda_builder", features = ["rustc_codegen_nvvm", "llvm21"] }
+cuda_std = { path = "/home/ilya/rust-cuda/crates/cuda_std" }
 cat_common = { path = "crates/cat_common" }
