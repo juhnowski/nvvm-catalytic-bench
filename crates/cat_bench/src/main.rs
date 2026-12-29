@@ -3,13 +3,75 @@ use cat_common::{PAGE_SIZE_BYTES, WORDS_PER_PAGE};
 use cust::memory::AsyncCopyDestination;
 use cust::prelude::*;
 use std::error::Error;
+use std::ffi::{c_char, c_int, c_void, CString};
+use std::fs::OpenOptions;
 use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
 use std::time::Instant;
 
 static PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/cat_kernels.ptx"));
 
 const NUM_PAGES: usize = 16_384; // Батч = 64 МБ (16384 * 4KB)
 const CATALYST_WORDS: usize = 4 * 1024 * 1024; // 32 МБ каталитической памяти (степень двойки)
+
+// Минимальные FFI-биндинги к NVIDIA GPUDirect Storage (libcufile.so)
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct CUfileError {
+    err: c_int,
+    cu_err: c_int,
+}
+
+#[repr(C)]
+union CUfileHandleUnion {
+    fd: c_int,
+    handle: *mut c_void,
+}
+
+#[repr(C)]
+struct CUfileDescr {
+    type_: c_int, // 1 = CU_FILE_HANDLE_TYPE_OPAQUE_FD
+    handle: CUfileHandleUnion,
+    fs_ops: *const c_void,
+}
+
+type FnCuFileDriverOpen = unsafe extern "C" fn() -> CUfileError;
+type FnCuFileDriverClose = unsafe extern "C" fn() -> CUfileError;
+type FnCuFileHandleRegister =
+    unsafe extern "C" fn(fh: *mut *mut c_void, descr: *mut CUfileDescr) -> CUfileError;
+type FnCuFileHandleDeregister = unsafe extern "C" fn(fh: *mut c_void);
+type FnCuFileBufRegister =
+    unsafe extern "C" fn(dev_ptr: *const c_void, length: usize, flags: c_int) -> CUfileError;
+type FnCuFileBufDeregister = unsafe extern "C" fn(dev_ptr: *const c_void) -> CUfileError;
+type FnCuFileRead = unsafe extern "C" fn(
+    fh: *mut c_void,
+    dev_ptr: *mut c_void,
+    size: usize,
+    file_offset: i64,
+    dev_offset: i64,
+) -> isize;
+type FnCuFileWrite = unsafe extern "C" fn(
+    fh: *mut c_void,
+    dev_ptr: *const c_void,
+    size: usize,
+    file_offset: i64,
+    dev_offset: i64,
+) -> isize;
+
+extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+unsafe fn load_sym<T>(lib: *mut c_void, name: &str) -> Result<T, Box<dyn Error>> {
+    let c_name = CString::new(name)?;
+    let ptr = dlsym(lib, c_name.as_ptr());
+    if ptr.is_null() {
+        return Err(format!("Не найден символ {} в libcufile.so", name).into());
+    }
+    Ok(std::mem::transmute_copy(&ptr))
+}
 
 fn log_step(msg: &str) {
     print!("{}... ", msg);
@@ -104,15 +166,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     let compute_sec = t_compute.elapsed().as_secs_f64();
     println!("ОК ({:.2?})", t_compute.elapsed());
 
-    let total_gb = (NUM_PAGES * PAGE_SIZE_BYTES * iterations) as f64 / 1e9;
-    println!("\n=== РЕЗУЛЬТАТ №1: Чистые вычисления GPU (VRAM / аналог GDS) ===");
+    let batch_bytes = NUM_PAGES * PAGE_SIZE_BYTES;
+    let total_gb = (batch_bytes * iterations) as f64 / 1e9;
+    println!("\n=== РЕЗУЛЬТАТ №1: Чистые вычисления GPU (VRAM / потолок ядра) ===");
     println!("Пропускная способность: {:.2} ГБ/с", total_gb / compute_sec);
     println!(
         "Скорость 4K-блоков:      {:.0} IOPS",
         (NUM_PAGES * iterations) as f64 / compute_sec
     );
 
-    log_step("\n5. Замер полного цикла с PCIe (Host <-> Device, 50 итераций)");
+    log_step("\n5. Замер полного цикла с PCIe через CPU RAM (Host <-> Device, 50 итераций)");
     let mut out_pages = vec![0u64; total_words];
     let mut out_hashes = vec![0u64; NUM_PAGES];
 
@@ -137,14 +200,106 @@ fn main() -> Result<(), Box<dyn Error>> {
     let pcie_sec = t_pcie.elapsed().as_secs_f64();
     println!("ОК ({:.2?})", t_pcie.elapsed());
 
-    println!("\n=== РЕЗУЛЬТАТ №2: Полный цикл с PCIe (без GDS) ===");
+    println!("\n=== РЕЗУЛЬТАТ №2: Полный цикл через CPU RAM (без GDS) ===");
     println!("Пропускная способность: {:.2} ГБ/с", total_gb / pcie_sec);
     println!(
         "Скорость 4K-блоков:      {:.0} IOPS",
         (NUM_PAGES * iterations) as f64 / pcie_sec
     );
     println!("Хеш страницы #0:         0x{:016x}", out_hashes[0]);
-    println!("\nТриумф!");
 
-    Ok(())
+    // 6. Замер реального цикла с GPUDirect Storage (/dev/nvme0n1 <-> VRAM)
+    let nvme_path = "/dev/nvme0n1";
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(0o40000) // O_DIRECT на Linux x86_64
+        .open(nvme_path)
+    {
+        Ok(file) => {
+            log_step("\n6. Замер реального цикла с GPUDirect Storage (/dev/nvme0n1 <-> VRAM, 50 итераций)");
+            unsafe {
+                let lib_name = CString::new("libcufile.so.0")?;
+                let lib = dlopen(lib_name.as_ptr(), 2); // RTLD_NOW
+                if lib.is_null() {
+                    return Err("Не удалось загрузить libcufile.so.0".into());
+                }
+
+                let cu_driver_open: FnCuFileDriverOpen = load_sym(lib, "cuFileDriverOpen")?;
+                let cu_driver_close: FnCuFileDriverClose = load_sym(lib, "cuFileDriverClose")?;
+                let cu_handle_reg: FnCuFileHandleRegister = load_sym(lib, "cuFileHandleRegister")?;
+                let cu_handle_dereg: FnCuFileHandleDeregister = load_sym(lib, "cuFileHandleDeregister")?;
+                let cu_buf_reg: FnCuFileBufRegister = load_sym(lib, "cuFileBufRegister")?;
+                let cu_buf_dereg: FnCuFileBufDeregister = load_sym(lib, "cuFileBufDeregister")?;
+                let cu_read: FnCuFileRead = load_sym(lib, "cuFileRead")?;
+                let cu_write: FnCuFileWrite = load_sym(lib, "cuFileWrite")?;
+
+                let status = cu_driver_open();
+                if status.err != 0 {
+                    return Err(format!("cuFileDriverOpen error: {}", status.err).into());
+                }
+
+                let mut descr = CUfileDescr {
+                    type_: 1, // CU_FILE_HANDLE_TYPE_OPAQUE_FD
+                    handle: CUfileHandleUnion { fd: file.as_raw_fd() },
+                    fs_ops: std::ptr::null(),
+                };
+                let mut cf_handle: *mut c_void = std::ptr::null_mut();
+                let status = cu_handle_reg(&mut cf_handle, &mut descr);
+                if status.err != 0 {
+                    return Err(format!("cuFileHandleRegister error: {}", status.err).into());
+                }
+
+                let dev_ptr = d_pages.as_device_ptr().as_raw() as *mut c_void;
+                let status = cu_buf_reg(dev_ptr, batch_bytes, 0);
+                if status.err != 0 {
+                    return Err(format!("cuFileBufRegister error: {}", status.err).into());
+                }
+
+                // Предварительно записываем 64 МБ исходных страниц на /dev/nvme0n1 (смещение 0)
+                d_pages.copy_from(&host_pages)?;
+                let written = cu_write(cf_handle, dev_ptr, batch_bytes, 0, 0);
+assert_eq!(written as usize, batch_bytes, "Ошибка начальной записи на NVMe");
+let t_gds = Instant::now();
+for _ in 0..iterations {
+// 1) Прямое чтение с NVMe в VRAM (обход CPU!)
+let r = cu_read(cf_handle, dev_ptr, batch_bytes, 0, 0);
+assert_eq!(r as usize, batch_bytes, "Ошибка cuFileRead");
+// 2) Каталитическая дедупликация и компрессия прямо в VRAM
+launch!(
+fwd_kernel<<<grid, block, 0, stream>>>(
+d_pages.as_device_ptr(),
+d_catalyst.as_device_ptr(),
+d_hashes.as_device_ptr(),
+NUM_PAGES as u32,
+mask
+)
+)?;
+stream.synchronize()?;
+// 3) Прямая запись результата из VRAM обратно на NVMe (смещение 64 МБ)
+let w = cu_write(cf_handle, dev_ptr, batch_bytes, batch_bytes as i64, 0);
+assert_eq!(w as usize, batch_bytes, "Ошибка cuFileWrite");
+}
+let gds_sec = t_gds.elapsed().as_secs_f64();
+println!("ОК ({:.2?})", t_gds.elapsed());
+println!("\n=== РЕЗУЛЬТАТ №3: Полный цикл с GPUDirect Storage (NVMe <-> VRAM) ===");
+println!("Пропускная способность: {:.2} ГБ/с", total_gb / gds_sec);
+println!(
+"Скорость 4K-блоков:      {:.0} IOPS",
+(NUM_PAGES * iterations) as f64 / gds_sec
+);
+cu_buf_dereg(dev_ptr);
+cu_handle_dereg(cf_handle);
+cu_driver_close();
+}
+}
+Err(e) => {
+println!(
+"\n[Пропуск этапа №6 GDS: не удалось открыть {} с O_DIRECT ({}). Запусти через sudo -E!]",
+nvme_path, e
+);
+}
+}
+println!("\nТриумф!");
+Ok(())
 }

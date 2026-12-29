@@ -2,6 +2,7 @@
 
 let
   cuda = pkgs.cudaPackages_13_2;
+  cufile = cuda.libcufile;
 in
 pkgs.mkShell {
   nativeBuildInputs = with pkgs; [
@@ -14,6 +15,8 @@ pkgs.mkShell {
 
   buildInputs = [
     cuda.cudatoolkit
+    cufile
+    pkgs.liburcu
     pkgs.openssl
     pkgs.libxml2
     pkgs.zlib
@@ -26,6 +29,8 @@ pkgs.mkShell {
   BINDGEN_EXTRA_CLANG_ARGS = "-isystem ${pkgs.stdenv.cc.libc.dev}/include";
 
   shellHook = ''
-    export LD_LIBRARY_PATH="/run/opengl-driver/lib:${cuda.cudatoolkit}/nvvm/lib64:${cuda.cudatoolkit}/lib64:$LD_LIBRARY_PATH"
+    CUFILE_LIB="${cufile.lib}/lib:${cufile}/lib"
+    export CUFILE_ENV_PATH_JSON=/etc/cufile.json
+    export LD_LIBRARY_PATH="/run/opengl-driver/lib:$CUFILE_LIB:${pkgs.liburcu}/lib:${cuda.cudatoolkit}/nvvm/lib64:${cuda.cudatoolkit}/lib64:$LD_LIBRARY_PATH"
   '';
 }
